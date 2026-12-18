@@ -12,5 +12,8 @@
     "seed": "npm --workspace @concierge/server run seed",
     "mobile": "npm --prefix apps/mobile run start"
   },
-  "license": "UNLICENSED"
+  "license": "UNLICENSED",
+  "devDependencies": {
+    "firebase-tools": "^16.0.0"
+  }
 }

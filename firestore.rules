@@ -1,0 +1,313 @@
+
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ==================================================
+    // IDENTITY AND AUTHORIZATION
+    // ==================================================
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    // Admin privileges must be assigned through a trusted
+    // Firebase Admin SDK process, never through public registration.
+    function isAdmin() {
+      return signedIn() && request.auth.token.admin == true;
+    }
+
+    function isOwnUser(uid) {
+      return signedIn() && request.auth.uid == uid;
+    }
+
+    function eventExists(eventId) {
+      return exists(
+        /databases/$(database)/documents/events/$(eventId)
+      );
+    }
+
+    function ownsEvent(eventId) {
+      return isAdmin()
+        && eventExists(eventId)
+        && get(
+          /databases/$(database)/documents/events/$(eventId)
+        ).data.adminId == request.auth.uid;
+    }
+
+    function isConnectedToEvent(eventId) {
+      return signedIn()
+        && exists(
+          /databases/$(database)/documents/users/$(request.auth.uid)
+        )
+        && get(
+          /databases/$(database)/documents/users/$(request.auth.uid)
+        ).data.connectedEventId == eventId;
+    }
+
+    function hasArchivedMessageStatus(messageId) {
+      return signedIn()
+        && exists(
+          /databases/$(database)/documents/users/$(request.auth.uid)/message_status/$(messageId)
+        )
+        && get(
+          /databases/$(database)/documents/users/$(request.auth.uid)/message_status/$(messageId)
+        ).data.isArchived == true
+        && get(
+          /databases/$(database)/documents/users/$(request.auth.uid)/message_status/$(messageId)
+        ).data.isDeleted != true;
+    }
+
+    // ==================================================
+    // USER PROFILES
+    // ==================================================
+
+    match /users/{uid} {
+
+      // Users can retrieve their own profile.
+      allow get: if isOwnUser(uid);
+
+      // Admins can list members connected to events they own.
+      allow list: if isAdmin()
+        && resource.data.connectedEventId is string
+        && ownsEvent(resource.data.connectedEventId);
+
+      // Public registration creates ordinary user profiles only.
+      allow create: if isOwnUser(uid)
+        && request.resource.data.keys().hasOnly([
+          'email',
+          'name',
+          'role',
+          'organization',
+          'notifications_consent',
+          'security_need',
+          'createdAt'
+        ])
+        && request.resource.data.role == 'user'
+        && request.resource.data.email == request.auth.token.email
+        && request.resource.data.name is string
+        && request.resource.data.notifications_consent is bool
+        && request.resource.data.createdAt == request.time;
+
+      // Users can only update their event connection information.
+      allow update: if isOwnUser(uid)
+        && request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly([
+            'connectedEventId',
+            'connectedAdminId',
+            'lastConnected'
+          ])
+        && request.resource.data.connectedEventId is string
+        && eventExists(request.resource.data.connectedEventId)
+        && request.resource.data.connectedAdminId ==
+          get(
+            /databases/$(database)/documents/events/$(request.resource.data.connectedEventId)
+          ).data.adminId
+        && request.resource.data.lastConnected == request.time;
+
+      // Profile deletion is not available through the mobile client.
+      allow delete: if false;
+
+      // ==================================================
+      // PER-USER MESSAGE STATUS
+      // ==================================================
+
+      match /message_status/{messageId} {
+
+        // Users can only read their own message-status records.
+        allow get, list: if isOwnUser(uid);
+
+        // Creation does not depend on an existing document.
+        allow create: if isOwnUser(uid)
+          && request.resource.data.keys().hasOnly([
+            'readAt',
+            'isArchived',
+            'archivedAt',
+            'isDeleted',
+            'deletedAt'
+          ])
+          && (
+            !('isArchived' in request.resource.data)
+            || request.resource.data.isArchived is bool
+          )
+          && (
+            !('isDeleted' in request.resource.data)
+            || request.resource.data.isDeleted is bool
+          );
+
+        // Updates are restricted to the user's own status fields.
+        allow update: if isOwnUser(uid)
+          && request.resource.data.keys().hasOnly([
+            'readAt',
+            'isArchived',
+            'archivedAt',
+            'isDeleted',
+            'deletedAt'
+          ])
+          && request.resource.data.diff(resource.data).affectedKeys()
+            .hasOnly([
+              'readAt',
+              'isArchived',
+              'archivedAt',
+              'isDeleted',
+              'deletedAt'
+            ])
+          && (
+            !('isArchived' in request.resource.data)
+            || request.resource.data.isArchived is bool
+          )
+          && (
+            !('isDeleted' in request.resource.data)
+            || request.resource.data.isDeleted is bool
+          );
+
+        allow delete: if false;
+      }
+    }
+
+    // ==================================================
+    // EVENTS
+    // ==================================================
+
+    match /events/{eventId} {
+
+      // Authenticated users can retrieve an event using its QR/code.
+      allow get: if signedIn();
+
+      // Admins can only list their own events.
+      allow list: if isAdmin()
+        && resource.data.adminId == request.auth.uid;
+
+      // Only an authorized admin can create an event under their UID.
+      allow create: if isAdmin()
+        && request.resource.data.keys().hasOnly([
+          'eventName',
+          'date',
+          'location',
+          'description',
+          'adminId',
+          'createdAt'
+        ])
+        && request.resource.data.adminId == request.auth.uid
+        && request.resource.data.eventName is string
+        && request.resource.data.createdAt == request.time;
+
+      // Editing and deletion are denied until separately reviewed.
+      allow update, delete: if false;
+    }
+
+    // ==================================================
+    // BROADCAST MESSAGES
+    // ==================================================
+
+    match /broadcast_messages/{messageId} {
+
+      // Individual document reads:
+      // 1. Admin reads their own messages.
+      // 2. Connected users read active event messages.
+      // 3. Users retrieve messages they previously archived.
+      allow get: if (
+          isAdmin()
+          && resource.data.createdBy == request.auth.uid
+        ) || (
+          signedIn()
+          && resource.data.isActive == true
+          && resource.data.eventId is string
+          && isConnectedToEvent(resource.data.eventId)
+        ) || hasArchivedMessageStatus(messageId);
+
+      // Collection queries must be constrained to either:
+      // admin-owned messages or active messages for a connected event.
+      // Archived messages are retrieved individually by document ID.
+      allow list: if (
+          isAdmin()
+          && resource.data.createdBy == request.auth.uid
+        ) || (
+          signedIn()
+          && resource.data.isActive == true
+          && resource.data.eventId is string
+          && isConnectedToEvent(resource.data.eventId)
+        );
+
+      // Only authorized admins can create broadcasts for their events.
+      allow create: if isAdmin()
+        && request.resource.data.keys().hasOnly([
+          'title',
+          'message',
+          'type',
+          'eventId',
+          'eventName',
+          'createdBy',
+          'createdByEmail',
+          'createdAt',
+          'expiresAt',
+          'isActive'
+        ])
+        && request.resource.data.createdBy == request.auth.uid
+        && request.resource.data.createdByEmail == request.auth.token.email
+        && request.resource.data.eventId is string
+        && ownsEvent(request.resource.data.eventId)
+        && request.resource.data.title is string
+        && request.resource.data.message is string
+        && request.resource.data.type in [
+          'general',
+          'emergency'
+        ]
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.expiresAt is timestamp
+        && request.resource.data.isActive == true;
+
+      // Admins can only deactivate their own broadcasts.
+      allow update: if isAdmin()
+        && resource.data.createdBy == request.auth.uid
+        && request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['isActive'])
+        && request.resource.data.isActive == false;
+
+      allow delete: if false;
+    }
+
+    // ==================================================
+    // CONCIERGE REQUESTS
+    // ==================================================
+
+    match /concierge_requests/{requestId} {
+
+      // Users can only retrieve their own requests.
+      allow get, list: if signedIn()
+        && resource.data.userId == request.auth.uid;
+
+      // Users can create requests only under their own UID.
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly([
+          'userId',
+          'category',
+          'details',
+          'status',
+          'createdAt',
+          'updatedAt'
+        ])
+        && request.resource.data.userId == request.auth.uid
+        && request.resource.data.category is string
+        && request.resource.data.details is string
+        && request.resource.data.status == 'open'
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+
+      // No user-side modification or deletion.
+      allow update, delete: if false;
+    }
+
+    // ==================================================
+    // DEFAULT DENY
+    // ==================================================
+
+    // All collections not explicitly authorized above
+    // are denied by default.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
+
